@@ -1,1 +1,64 @@
+name: Clima (modelos)
 
+on:
+  workflow_dispatch:
+    inputs:
+      modelo:
+        description: "Modelo: IFS, AIFS, IFS-OLAS, GFS, GFS-OLAS, GEFS, ICON, GEM, ARPEGE, WRF o todos"
+        required: true
+        default: "todos"
+      corrida:
+        description: "Corrida AAAAMMDDHH (vacío = la última publicada)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "41 */6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  elegir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      lista: ${{ steps.l.outputs.lista }}
+    steps:
+      - id: l
+        env:
+          MODELO: ${{ inputs.modelo }}
+        run: |
+          M="$(echo "${MODELO:-todos}" | tr '[:lower:]' '[:upper:]' | tr -d ' ')"
+          TODOS='["IFS","AIFS","IFS-OLAS","GFS","GFS-OLAS","GEFS","ICON","GEM","ARPEGE","WRF"]'
+          if [ "$M" = "TODOS" ]; then echo "lista=$TODOS" >> "$GITHUB_OUTPUT";
+          elif echo "$TODOS" | grep -q "\"$M\""; then echo "lista=[\"$M\"]" >> "$GITHUB_OUTPUT";
+          else echo "Modelo desconocido: $M"; exit 1; fi
+
+  correr:
+    needs: elegir
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        modelo: ${{ fromJSON(needs.elegir.outputs.lista) }}
+    concurrency:
+      group: clima-${{ matrix.modelo }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requisitos.txt
+      - run: pip install -r requisitos.txt
+      - name: Bajar, recortar y mandar
+        env:
+          CLIMA_WORKER_URL: ${{ secrets.CLIMA_WORKER_URL }}
+          CLIMA_SECRETO: ${{ secrets.CLIMA_SECRETO }}
+          MODELO: ${{ matrix.modelo }}
+          CORRIDA: ${{ inputs.corrida }}
+        run: |
+          if [ -n "$CORRIDA" ] && ! echo "$CORRIDA" | grep -Eq '^[0-9]{10}$'; then echo "Corrida inválida: $CORRIDA"; exit 1; fi
+          python -m clima "$MODELO" "$CORRIDA"
