@@ -12,8 +12,10 @@ import numpy as np
 
 from . import comun as C
 
-BASE = C.os.environ.get("ECMWF_BASE", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com").rstrip("/")
-ATM = ["10u", "10v", "2t", "2d", "msl", "tp", "tcc", "10fg", "mucape"]
+# Los mismos archivos están en varios lugares: si uno falla, se prueba el siguiente.
+BASES = [x.rstrip("/") for x in C.os.environ.get("ECMWF_BASE", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com|"
+         "https://storage.googleapis.com/ecmwf-open-data|https://data.ecmwf.int/forecasts").split("|") if x.strip()]
+ATM = ["10u", "10v", "2t", "2d", "msl", "tp", "tcc", "10fg", "10fg3", "mucape"]
 OLAS = ["swh", "mwd", "pp1d", "shww", "mdww", "mpww", "shts", "mdts", "mpts"]
 CFG = {
     "IFS": {"rutas": ["ifs"], "stream": "oper", "pasos": C.PASOS_3H, "horas": [0, 12], "params": ATM},
@@ -22,13 +24,23 @@ CFG = {
 }
 
 
-def url(c, ruta, stream, paso):
+def url(c, ruta, stream, paso, base=None):
     f, hh = c.strftime("%Y%m%d"), c.hour
-    return "%s/%s/%02dz/%s/0p25/%s/%s%02d0000-%dh-%s-fc.grib2" % (BASE, f, hh, ruta, stream, f, hh, paso, stream)
+    return "%s/%s/%02dz/%s/0p25/%s/%s%02d0000-%dh-%s-fc.grib2" % (base or BASES[0], f, hh, ruta, stream, f, hh, paso, stream)
 
 
-def indice(u):
-    t = C.pedir(u[:-6] + ".index")
+def pedir(c, ruta, stream, paso, sufijo="grib2", rango=None, cabeza=False, motivos=None):
+    """Pide el archivo (o un pedazo) probando cada copia hasta que una responda."""
+    for base in BASES:
+        u = url(c, ruta, stream, paso, base)[:-6] + "." + sufijo
+        r = C.pedir(u, rango, cabeza=cabeza, intentos=2, espera=60, motivos=motivos)
+        if r:
+            return r
+    return None
+
+
+def indice(c, ruta, stream, paso, motivos=None):
+    t = pedir(c, ruta, stream, paso, "index", motivos=motivos)
     if not t:
         return None
     out = {}
@@ -38,14 +50,14 @@ def indice(u):
         except Exception:
             continue
         p = x.get("param")
-        if p and p not in out and x.get("levtype", "sfc") == "sfc":
+        if p and p not in out and x.get("levtype", "sfc") in ("sfc", "hl", "") and "_offset" in x and "_length" in x:
             out[p] = (int(x["_offset"]), int(x["_length"]))
     return out
 
 
 def disponible(cfg, c):
     for ruta in cfg["rutas"]:
-        if C.pedir(url(c, ruta, cfg["stream"], cfg["pasos"][-1])[:-6] + ".index", cabeza=True):
+        if pedir(c, ruta, cfg["stream"], cfg["pasos"][-1], "index", cabeza=True):
             return ruta
     return None
 
@@ -68,25 +80,35 @@ def correr(modelo, corrida=None):
         return True
     C.log(modelo, "corrida", corr, "carpeta", ruta)
 
+    motivos, vistos_idx = [], set()
+
     def paso(fh):
-        u = url(c, ruta, cfg["stream"], fh)
-        idx = indice(u) or {}
+        idx = indice(c, ruta, cfg["stream"], fh, motivos)
+        if idx is None:
+            motivos.append("sin índice del paso %d" % fh)
+            return fh, {}
+        vistos_idx.update(idx.keys())
         res = {}
         for p in cfg["params"]:
             if p in idx:
                 o, n = idx[p]
-                b = C.pedir(u, (o, o + n - 1))
-                if b:
-                    res[p] = C.leer_grib(b)
+                b = pedir(c, ruta, cfg["stream"], fh, rango=(o, o + n - 1), motivos=motivos)
+                g = C.leer_grib(b) if b and len(b) == n else None
+                if g is not None:
+                    res["10fg" if p == "10fg3" else p] = g
+                elif b:
+                    motivos.append("%s paso %d: llegaron %d bytes de %d" % (p, fh, len(b), n))
         return fh, res
 
     campos = {}
-    with cf.ThreadPoolExecutor(max_workers=8) as pool:
+    with cf.ThreadPoolExecutor(max_workers=6) as pool:
         for fh, res in pool.map(paso, cfg["pasos"]):
             campos[fh] = res
     pasos = [fh for fh in cfg["pasos"] if campos.get(fh)]
     if len(pasos) < len(cfg["pasos"]) * 0.8:
         C.log(modelo, ": faltan pasos (%d de %d); no se manda." % (len(pasos), len(cfg["pasos"])))
+        C.log(modelo, ": pasos que sí llegaron", pasos, "· variables en el índice", sorted(vistos_idx)[:40])
+        C.log(modelo, ": motivos (muestra)", sorted(set(motivos))[:15])
         return False
     ref = next(iter(campos[pasos[-1]].values()))
     lats, lons = ref.lats, ref.lons

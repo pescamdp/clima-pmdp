@@ -2,33 +2,37 @@
 ICON (servicio meteorológico de Alemania, DWD): datos abiertos sin registro, licencia CC BY 4.0
 ("Fuente: Deutscher Wetterdienst"). Global de 13 km en grilla de triángulos (icosaédrica): se pasa a una grilla común
 de 0,125° tomando, para cada punto, la celda del ICON más cercana. Corridas 00/06/12/18, cada hora hasta 78 h.
-Cada variable y cada paso vienen en un archivo propio comprimido (.grib2.bz2) del mundo entero.
+Desde diciembre de 2026 el DWD publica con la estructura nueva ("v1"): un archivo GRIB2 por variable y paso,
+https://opendata.dwd.de/weather/nwp/v1/m/icon/p/T_2M/r/2026-12-04T06%3A00/s/PT072H00M.grib2
 """
 import bz2
 import concurrent.futures as cf
+import os
 
 import numpy as np
 
 from . import comun as C
 
-BASE = C.os.environ.get("ICON_BASE", "https://opendata.dwd.de/weather/nwp/icon/grib").rstrip("/")
+BASE = C.os.environ.get("ICON_BASE", "https://opendata.dwd.de/weather/nwp/v1/m/icon").rstrip("/")
+# grilla R3B07 del ICON (la misma siempre): si el DWD no publica las coordenadas, se toman del archivo de grilla oficial
+GRILLA_URL = C.os.environ.get("ICON_GRILLA_URL", "http://icon-downloads.mpimet.mpg.de/grids/public/edzw/icon_grid_0026_R03B07_G.nc")
+CACHE = os.path.expanduser(C.os.environ.get("CLIMA_CACHE", "~/.cache/clima"))
 HORAS = [0, 6, 12, 18]
 # variable del DWD -> clave del paquete
-VARS = {"u_10m": "u", "v_10m": "v", "vmax_10m": "raf", "t_2m": "t", "td_2m": "td", "pmsl": "p",
-        "tot_prec": "pp", "clct": "nub", "cape_ml": "cape"}
+VARS = {"U_10M": "u", "V_10M": "v", "VMAX_10M": "raf", "T_2M": "t", "TD_2M": "td", "PMSL": "p",
+        "TOT_PREC": "pp", "CLCT": "nub", "CAPE_ML": "cape"}
 D = 0.125
 
 
-def url(c, var, fh=None, invariante=False):
-    corr, hh = c.strftime("%Y%m%d%H"), c.strftime("%H")
-    if invariante:
-        return "%s/%s/%s/icon_global_icosahedral_time-invariant_%s_%s.grib2.bz2" % (BASE, hh, var, corr, var.upper())
-    return "%s/%s/%s/icon_global_icosahedral_single-level_%s_%03d_%s.grib2.bz2" % (BASE, hh, var, corr, fh, var.upper())
+def url(c, var, fh):
+    return "%s/p/%s/r/%sT%s%%3A00/s/PT%03dH00M.grib2" % (BASE, var, c.strftime("%Y-%m-%d"), c.strftime("%H"), fh)
 
 
 def valores(b):
     import eccodes as ec
-    h = ec.codes_new_from_message(bz2.decompress(b))
+    if b[:3] == b"BZh":
+        b = bz2.decompress(b)
+    h = ec.codes_new_from_message(b)
     try:
         v = ec.codes_get_values(h).astype("float32")
         try:
@@ -41,34 +45,76 @@ def valores(b):
         ec.codes_release(h)
 
 
+def coordenadas(c, n_celdas):
+    """Latitud y longitud (grados) de las celdas del ICON dentro de la zona. Devuelve (índices, lat, lon) o None."""
+    dom = C.DOMINIO
+    archivo = os.path.join(CACHE, "icon_celdas_%d_%g_%g_%g_%g.npz" % (n_celdas, dom["lat0"], dom["lat1"], dom["lon0"], dom["lon1"]))
+    if os.path.exists(archivo):
+        z = np.load(archivo)
+        C.log("ICON: coordenadas de la grilla desde la caché")
+        return z["sel"], z["la"], z["lo"]
+    la = lo = None
+    # 1) las coordenadas que publica el DWD con cada corrida (si están)
+    for x in [c] + [c - C.dt.timedelta(hours=6 * k) for k in range(1, 4)]:
+        bla, blo = C.pedir(url(x, "CLAT", 0), intentos=1), C.pedir(url(x, "CLON", 0), intentos=1)
+        if bla and blo:
+            la, lo = valores(bla).astype("float64"), valores(blo).astype("float64")
+            C.log("ICON: coordenadas del DWD (corrida %s)" % x.strftime("%Y%m%d%H"))
+            break
+    # 2) el archivo de grilla oficial
+    if la is None:
+        C.log("ICON: el DWD no publica las coordenadas; se baja el archivo de grilla oficial")
+        ruta = "/tmp/icon_grilla.nc"
+        if C.bajar_a_archivo(GRILLA_URL, ruta):
+            import netCDF4
+            with netCDF4.Dataset(ruta) as ds:
+                la, lo = np.array(ds.variables["clat"][:], "float64"), np.array(ds.variables["clon"][:], "float64")
+            os.remove(ruta)
+    if la is None:
+        return None
+    if len(la) != n_celdas:
+        C.log("ICON: la grilla tiene %d celdas y los datos %d; no coinciden" % (len(la), n_celdas))
+        return None
+    if np.nanmax(np.abs(la)) <= 3.2:          # vienen en radianes
+        la, lo = np.degrees(la), np.degrees(lo)
+    lo = ((lo + 180.0) % 360.0) - 180.0
+    sel = np.where((la > dom["lat0"] - 1) & (la < dom["lat1"] + 1) & (lo > dom["lon0"] - 1) & (lo < dom["lon1"] + 1))[0]
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        np.savez(archivo, sel=sel.astype("int32"), la=la[sel].astype("float32"), lo=lo[sel].astype("float32"))
+    except Exception:
+        pass
+    return sel, la[sel], lo[sel]
+
+
 def correr(modelo="ICON", corrida=None):
     from scipy.spatial import cKDTree
     pasos = C.PASOS
     cands = [C.corrida_dt(corrida)] if corrida else C.ultimas_corridas(HORAS, n=4, demora_min=4)
     c = None
     for x in cands:
-        if C.pedir(url(x, "t_2m", pasos[-1]), cabeza=True):
+        if C.pedir(url(x, "T_2M", pasos[-1]), cabeza=True):
             c = x
             break
     if not c:
-        C.log("ICON: no hay una corrida completa publicada (el DWD guarda solo las últimas 24 h).")
+        C.log("ICON: no hay una corrida completa publicada (el DWD guarda solo las últimas 24 h). Probé:", url(cands[0], "T_2M", pasos[-1]))
         return False
     corr = c.strftime("%Y%m%d%H")
     if not corrida and C.ya_esta(modelo, corr):
         C.log(modelo, corr, "ya estaba en el worker; nada que hacer.")
         return True
     C.log("ICON corrida", corr)
-    bla, blo = C.pedir(url(c, "clat", invariante=True)), C.pedir(url(c, "clon", invariante=True))
-    if not bla or not blo:
-        C.log("ICON: no se pudieron bajar las coordenadas de la grilla.")
+    muestra = C.pedir(url(c, "T_2M", 0))
+    if not muestra:
+        C.log("ICON: no se pudo bajar el primer archivo.")
         return False
-    la = valores(bla).astype("float64")
-    lo = valores(blo).astype("float64")
-    if np.nanmax(np.abs(la)) <= 3.2:          # vienen en radianes
-        la, lo = np.degrees(la), np.degrees(lo)
-    lo = ((lo + 180.0) % 360.0) - 180.0
+    n_celdas = len(valores(muestra))
+    co = coordenadas(c, n_celdas)
+    if co is None:
+        C.log("ICON: no se pudieron conseguir las coordenadas de la grilla.")
+        return False
+    sel, la_s, lo_s = co
     dom = C.DOMINIO
-    sel = np.where((la > dom["lat0"] - 1) & (la < dom["lat1"] + 1) & (lo > dom["lon0"] - 1) & (lo < dom["lon1"] + 1))[0]
     lats = np.arange(dom["lat0"], dom["lat1"] + D / 2, D)
     lons = np.arange(dom["lon0"], dom["lon1"] + D / 2, D)
     LA, LO = np.meshgrid(lats, lons, indexing="ij")
@@ -76,7 +122,7 @@ def correr(modelo="ICON", corrida=None):
     def xyz(a, b):
         a, b = np.radians(a), np.radians(b)
         return np.stack([np.cos(a) * np.cos(b), np.cos(a) * np.sin(b), np.sin(a)], axis=-1)
-    arbol = cKDTree(xyz(la[sel], lo[sel]))
+    arbol = cKDTree(xyz(la_s.astype("float64"), lo_s.astype("float64")))
     dist, idx = arbol.query(xyz(LA.ravel(), LO.ravel()))
     origen = sel[idx]
     lejos = dist * 6371.0 > 20.0               # sin celda del ICON a menos de 20 km
@@ -87,7 +133,10 @@ def correr(modelo="ICON", corrida=None):
         b = C.pedir(url(c, var, fh))
         if not b:
             return var, fh, None
-        v = valores(b)[origen].reshape(LA.shape)
+        v = valores(b)
+        if len(v) != n_celdas:
+            return var, fh, None
+        v = v[origen].reshape(LA.shape)
         v[lejos.reshape(LA.shape)] = np.nan
         return var, fh, v
 
@@ -97,7 +146,7 @@ def correr(modelo="ICON", corrida=None):
         for var, fh, v in pool.map(tarea, trabajos):
             if v is not None:
                 R[(var, fh)] = v
-    ok = [fh for fh in pasos if (("u_10m", fh) in R and ("t_2m", fh) in R)]
+    ok = [fh for fh in pasos if (("U_10M", fh) in R and ("T_2M", fh) in R)]
     C.log("ICON: archivos leídos", len(R), "de", len(trabajos), "· pasos completos", len(ok))
     if len(ok) < len(pasos) * 0.8:
         C.log("ICON: faltan demasiados pasos; no se manda.")
@@ -107,7 +156,7 @@ def correr(modelo="ICON", corrida=None):
     for var, k in VARS.items():
         if not any((var, fh) in R for fh in ok):
             continue
-        if var == "tot_prec":                   # mm acumulados desde el inicio
+        if var == "TOT_PREC":                   # mm acumulados desde el inicio
             tz = C.tasas([R.get((var, fh)) for fh in ok], ok)
             datos["pp"] = np.stack([x if x is not None else vacio for x in tz])
             continue

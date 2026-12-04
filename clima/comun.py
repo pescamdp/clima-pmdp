@@ -53,8 +53,9 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def pedir(url, rango=None, cabeza=False, intentos=3, espera=90):
-    """GET (o HEAD) con reintentos. Devuelve bytes, True (HEAD) o None (no existe o no respondió)."""
+def pedir(url, rango=None, cabeza=False, intentos=3, espera=90, motivos=None):
+    """GET (o HEAD) con reintentos. Devuelve bytes, True (HEAD) o None (no existe o no respondió).
+    Si se pasa la lista `motivos`, anota ahí por qué falló (para el registro)."""
     h = dict(UA)
     if rango:
         h["Range"] = "bytes=%d-%s" % (rango[0], "" if rango[1] is None else rango[1])
@@ -62,14 +63,38 @@ def pedir(url, rango=None, cabeza=False, intentos=3, espera=90):
         try:
             req = urllib.request.Request(url, headers=h, method="HEAD" if cabeza else "GET")
             with urllib.request.urlopen(req, timeout=espera) as r:
-                return True if cabeza else r.read()
+                if cabeza:
+                    return True
+                d = r.read()
+                if rango and r.status == 200 and rango[1] is not None:   # el servidor ignoró el rango
+                    d = d[rango[0]:rango[1] + 1]
+                return d
         except urllib.error.HTTPError as e:
+            if motivos is not None:
+                motivos.append("HTTP %d %s" % (e.code, url.split("/")[2]))
             if e.code in (403, 404, 410):
                 return None
-        except Exception:
-            pass
+        except Exception as e:
+            if motivos is not None:
+                motivos.append("%s %s" % (type(e).__name__, url.split("/")[2]))
         time.sleep(2 + 3 * k)
     return None
+
+
+def bajar_a_archivo(url, ruta, espera=900):
+    """Baja un archivo grande directo al disco (sin cargarlo entero en memoria). Devuelve True si quedó completo."""
+    try:
+        req = urllib.request.Request(url, headers=UA)
+        with urllib.request.urlopen(req, timeout=espera) as r, open(ruta, "wb") as f:
+            while True:
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                f.write(b)
+        return os.path.getsize(ruta) > 0
+    except Exception as e:
+        log("No se pudo bajar", url, "·", type(e).__name__, e)
+        return False
 
 
 def ts(fecha_hora):
