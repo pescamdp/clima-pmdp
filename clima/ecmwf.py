@@ -18,8 +18,9 @@ BASES = [x.rstrip("/") for x in C.os.environ.get("ECMWF_BASE", "https://ecmwf-fo
 ATM = ["10u", "10v", "2t", "2d", "msl", "tp", "tcc", "10fg", "10fg3", "mucape"]
 OLAS = ["swh", "mwd", "pp1d", "shww", "mdww", "mpww", "shts", "mdts", "mpts"]
 CFG = {
-    "IFS": {"rutas": ["ifs"], "stream": "oper", "pasos": C.PASOS_3H, "horas": [0, 12], "params": ATM},
-    "AIFS": {"rutas": ["aifs-single", "aifs"], "stream": "oper", "pasos": C.PASOS_6H, "horas": [0, 6, 12, 18], "params": ATM},
+    # La lluvia (tp) del IFS viene en metros; la del AIFS, en kg/m² (que ya son milímetros).
+    "IFS": {"rutas": ["ifs"], "stream": "oper", "pasos": C.PASOS_3H, "horas": [0, 12], "params": ATM, "tp_metros": True},
+    "AIFS": {"rutas": ["aifs-single", "aifs"], "stream": "oper", "pasos": C.PASOS_6H, "horas": [0, 6, 12, 18], "params": ATM, "tp_metros": False},
     "IFS-OLAS": {"rutas": ["ifs"], "stream": "wave", "pasos": C.PASOS_3H, "horas": [0, 12], "params": OLAS},
 }
 
@@ -139,11 +140,22 @@ def correr(modelo, corrida=None):
             datos["nub"] = serie("tcc", lambda a: np.where(a <= 1.0001, a * 100.0, a))
         if "mucape" in vistos:
             datos["cape"] = serie("mucape")
-        if "tp" in vistos:   # metros acumulados desde el inicio -> mm por hora de cada tramo
-            acum = [campos[fh]["tp"].v * 1000.0 if "tp" in campos[fh] else None for fh in pasos]
+        if "tp" in vistos:   # acumulado desde el inicio (metros en el IFS, mm en el AIFS) -> mm por hora de cada tramo
+            fac = 1000.0 if cfg.get("tp_metros", True) else 1.0
+            acum = [campos[fh]["tp"].v * fac if "tp" in campos[fh] else None for fh in pasos]
+            # Control de unidad: en todo el pronóstico no llueven 3000 mm en ningún lado, ni menos de medio milímetro en toda la región.
+            fin = next((a for a in reversed(acum) if a is not None), None)
+            tope = float(np.nanmax(fin)) if fin is not None and np.isfinite(fin).any() else None
+            if tope is not None and tope > 3000:
+                C.log(modelo, ": la lluvia acumulada da %.0f mm; venía en mm y no en metros, se corrige." % tope)
+                acum = [a / 1000.0 if a is not None else None for a in acum]
+            elif tope is not None and fac == 1.0 and tope < 0.5:
+                C.log(modelo, ": la lluvia acumulada da %.4f; venía en metros y no en mm, se corrige." % tope)
+                acum = [a * 1000.0 if a is not None else None for a in acum]
             tz = C.tasas(acum, pasos)
             datos["pp"] = np.stack([x if x is not None else np.full((len(lats), len(lons)), np.nan) for x in tz])
     pasos_ts = [C.ts(c) + fh * 3600 for fh in pasos]
-    paq = C.armar_paquete(modelo, corr, pasos_ts, lats, lons, datos, {"fuente": "ECMWF (CC BY 4.0)"})
+    # pp_mm: marca de que la lluvia ya va en la unidad correcta (el worker descarta la lluvia de paquetes del AIFS sin esta marca).
+    paq = C.armar_paquete(modelo, corr, pasos_ts, lats, lons, datos, {"fuente": "ECMWF (CC BY 4.0)", "pp_mm": 1})
     C.log(modelo, ": paquete de %.1f MB" % (len(paq) / 1e6))
     return C.enviar(modelo, corr, paq)
