@@ -5,7 +5,8 @@ Piezas comunes del repositorio de clima de Pesca Mar del Plata.
 - Cada modelo se guarda en su propia grilla (sin mezclar): el pronóstico combinado lo arma el worker para cada lugar.
 - Pasos de tiempo: cada hora hasta 24 h y cada 3 h hasta 72 h (lo que el modelo tenga).
 - Unidades del paquete: viento y ráfaga en m/s, temperatura y punto de rocío en °C, presión en hPa, lluvia en mm por
-  hora (del tramo que termina en ese paso), nubosidad en %, energía para tormentas (CAPE) en J/kg, visibilidad en km,
+  hora (del tramo que termina en ese paso), nubosidad en % (total y, si el modelo las da, bajas / medias / altas),
+  energía para tormentas (CAPE) en J/kg, visibilidad en km,
   olas en m, s y grados.
 """
 import calendar
@@ -39,7 +40,10 @@ SIN_ENVIO = os.environ.get("CLIMA_SIN_ENVIO") == "1"
 # variables del paquete: clave -> (escala, desplazamiento). Valor guardado = round((x - desp) / escala) en int16.
 VARS = {
     "u": (0.01, 0.0), "v": (0.01, 0.0), "raf": (0.01, 0.0), "t": (0.01, 0.0), "td": (0.01, 0.0),
-    "p": (0.01, 1000.0), "pp": (0.01, 0.0), "nub": (0.01, 0.0), "cape": (1.0, 0.0), "vis": (0.01, 0.0),
+    "p": (0.01, 1000.0), "pp": (0.01, 0.0), "cape": (1.0, 0.0), "vis": (0.01, 0.0),
+    # nubes (%): total y bajas, medias y altas (23/12). Se guardan de a 1 %, que alcanza y comprime mucho mejor
+    # (la escala va en la cabecera de cada paquete, así que los paquetes viejos se siguen leyendo bien)
+    "nub": (1.0, 0.0), "nub_b": (1.0, 0.0), "nub_m": (1.0, 0.0), "nub_a": (1.0, 0.0),
     "hs": (0.001, 0.0), "tp": (0.01, 0.0), "dir": (0.02, 0.0),
     "hs_mv": (0.001, 0.0), "tp_mv": (0.01, 0.0), "dir_mv": (0.02, 0.0),
     "hs_sw": (0.001, 0.0), "tp_sw": (0.01, 0.0), "dir_sw": (0.02, 0.0),

@@ -20,7 +20,8 @@ CACHE = os.path.expanduser(C.os.environ.get("CLIMA_CACHE", "~/.cache/clima"))
 HORAS = [0, 6, 12, 18]
 # variable del DWD -> clave del paquete
 VARS = {"U_10M": "u", "V_10M": "v", "VMAX_10M": "raf", "T_2M": "t", "TD_2M": "td", "PMSL": "p",
-        "TOT_PREC": "pp", "CLCT": "nub", "CAPE_ML": "cape"}
+        "TOT_PREC": "pp", "CLCT": "nub", "CAPE_ML": "cape",
+        "CLCL": "nub_b", "CLCM": "nub_m", "CLCH": "nub_a"}   # nubes bajas, medias y altas (23/12)
 D = 0.125
 
 

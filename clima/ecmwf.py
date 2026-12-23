@@ -1,9 +1,13 @@
 """
 Centro Europeo (ECMWF): datos abiertos, licencia CC BY 4.0, en Amazon sin cuenta (bucket ecmwf-forecasts).
-  IFS       : modelo físico 0,25°, corridas 00 y 12 UTC, cada 3 h.
-  AIFS      : modelo con inteligencia artificial 0,25°, cada 6 h.
-  IFS-OLAS  : olas del Centro Europeo (WAM) 0,25°, cada 3 h.
+  IFS       : modelo físico a 0,1° (unos 9 km; desde el 20/10/2026 el Centro Europeo lo publica gratis, unas 2 horas
+              después que el de 0,25°), corridas 00/06/12/18 UTC, cada 3 h. Con nubes bajas, medias y altas.
+              Si el 0,1° no aparece en ninguna de las últimas corridas, se usa el de 0,25° (y se avisa en el registro).
+  AIFS      : modelo con inteligencia artificial 0,25° (solo existe a esa resolución), cada 6 h.
+  IFS-OLAS  : olas del Centro Europeo (WAM) a 0,1°, cada 3 h (con el mismo respaldo a 0,25°).
 Se bajan solo los campos necesarios pidiendo por rango de bytes (cada archivo trae un índice JSON).
+A 0,1° cada paso viene partido en dos archivos: superficie ("-sfc", el único que usamos) y niveles de presión ("-pl").
+Las corridas de 06 y 18 UTC del IFS se publican con otro nombre de "stream": scda (atmósfera) y scwv (olas).
 """
 import concurrent.futures as cf
 import json
@@ -15,33 +19,46 @@ from . import comun as C
 # Los mismos archivos están en varios lugares: si uno falla, se prueba el siguiente.
 BASES = [x.rstrip("/") for x in C.os.environ.get("ECMWF_BASE", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com|"
          "https://storage.googleapis.com/ecmwf-open-data|https://data.ecmwf.int/forecasts").split("|") if x.strip()]
-ATM = ["10u", "10v", "2t", "2d", "msl", "tp", "tcc", "10fg", "10fg3", "mucape"]
+ATM = ["10u", "10v", "2t", "2d", "msl", "tp", "tcc", "lcc", "mcc", "hcc", "10fg", "10fg3", "mucape"]
 OLAS = ["swh", "mwd", "pp1d", "shww", "mdww", "mpww", "shts", "mdts", "mpts"]
 CFG = {
     # La lluvia (tp) del IFS viene en metros; la del AIFS, en kg/m² (que ya son milímetros).
-    "IFS": {"rutas": ["ifs"], "stream": "oper", "pasos": C.PASOS_3H, "horas": [0, 12], "params": ATM, "tp_metros": True},
-    "AIFS": {"rutas": ["aifs-single", "aifs"], "stream": "oper", "pasos": C.PASOS_6H, "horas": [0, 6, 12, 18], "params": ATM, "tp_metros": False},
-    "IFS-OLAS": {"rutas": ["ifs"], "stream": "wave", "pasos": C.PASOS_3H, "horas": [0, 12], "params": OLAS},
+    # resol: resoluciones a probar, en orden de preferencia (ECMWF_RESOL=0p25 vuelve al de 25 km)
+    "IFS": {"rutas": ["ifs"], "stream": "oper", "pasos": C.PASOS_3H, "horas": [0, 6, 12, 18], "params": ATM, "tp_metros": True, "resol": ["0p1", "0p25"]},
+    "AIFS": {"rutas": ["aifs-single", "aifs"], "stream": "oper", "pasos": C.PASOS_6H, "horas": [0, 6, 12, 18], "params": ATM, "tp_metros": False, "resol": ["0p25"]},
+    "IFS-OLAS": {"rutas": ["ifs"], "stream": "wave", "pasos": C.PASOS_3H, "horas": [0, 6, 12, 18], "params": OLAS, "resol": ["0p1", "0p25"]},
 }
+if C.os.environ.get("ECMWF_RESOL", "").strip() == "0p25":
+    for _k in ("IFS", "IFS-OLAS"):
+        CFG[_k]["resol"] = ["0p25"]
 
 
-def url(c, ruta, stream, paso, base=None):
+def stream_de(cfg, c, ruta):
+    """El IFS de 06 y 18 UTC (corte corto) se llama scda / scwv; el resto, oper / wave."""
+    if ruta == "ifs" and c.hour in (6, 18):
+        return {"oper": "scda", "wave": "scwv"}.get(cfg["stream"], cfg["stream"])
+    return cfg["stream"]
+
+
+def url(c, ruta, stream, paso, base=None, resol="0p25"):
+    """0,25°: .../ifs/0p25/oper/20261223000000-24h-oper-fc.grib2 · 0,1°: .../ifs/0p1/oper/20261223000000-24h-oper-fc-sfc.grib2"""
     f, hh = c.strftime("%Y%m%d"), c.hour
-    return "%s/%s/%02dz/%s/0p25/%s/%s%02d0000-%dh-%s-fc.grib2" % (base or BASES[0], f, hh, ruta, stream, f, hh, paso, stream)
+    cola = "-sfc" if resol == "0p1" else ""
+    return "%s/%s/%02dz/%s/%s/%s/%s%02d0000-%dh-%s-fc%s.grib2" % (base or BASES[0], f, hh, ruta, resol, stream, f, hh, paso, stream, cola)
 
 
-def pedir(c, ruta, stream, paso, sufijo="grib2", rango=None, cabeza=False, motivos=None):
+def pedir(c, ruta, stream, paso, sufijo="grib2", rango=None, cabeza=False, motivos=None, resol="0p25"):
     """Pide el archivo (o un pedazo) probando cada copia hasta que una responda."""
     for base in BASES:
-        u = url(c, ruta, stream, paso, base)[:-6] + "." + sufijo
+        u = url(c, ruta, stream, paso, base, resol)[:-6] + "." + sufijo
         r = C.pedir(u, rango, cabeza=cabeza, intentos=2, espera=60, motivos=motivos)
         if r:
             return r
     return None
 
 
-def indice(c, ruta, stream, paso, motivos=None):
-    t = pedir(c, ruta, stream, paso, "index", motivos=motivos)
+def indice(c, ruta, stream, paso, motivos=None, resol="0p25"):
+    t = pedir(c, ruta, stream, paso, "index", motivos=motivos, resol=resol)
     if not t:
         return None
     out = {}
@@ -56,9 +73,9 @@ def indice(c, ruta, stream, paso, motivos=None):
     return out
 
 
-def disponible(cfg, c):
+def disponible(cfg, c, resol="0p25"):
     for ruta in cfg["rutas"]:
-        if pedir(c, ruta, cfg["stream"], cfg["pasos"][-1], "index", cabeza=True):
+        if pedir(c, ruta, stream_de(cfg, c, ruta), cfg["pasos"][-1], "index", cabeza=True, resol=resol):
             return ruta
     return None
 
@@ -66,12 +83,19 @@ def disponible(cfg, c):
 def correr(modelo, corrida=None):
     cfg = CFG[modelo]
     cands = [C.corrida_dt(corrida)] if corrida else C.ultimas_corridas(cfg["horas"], n=4, demora_min=5)
-    c, ruta = None, None
-    for x in cands:
-        ruta = disponible(cfg, x)
-        if ruta:
-            c = x
+    c, ruta, resol = None, None, None
+    # 1) la corrida más nueva que esté completa en la resolución preferida; 2) si esa resolución no aparece en ninguna, la siguiente.
+    #    (El 0,1° sale unas 2 horas después que el 0,25°: mientras tanto se queda la corrida anterior a 0,1°, que ya está en el worker.)
+    for rs in cfg["resol"]:
+        for x in cands:
+            r_ = disponible(cfg, x, rs)
+            if r_:
+                c, ruta, resol = x, r_, rs
+                break
+        if c:
             break
+        if rs != cfg["resol"][-1]:
+            C.log(modelo, ": no encontré la resolución", rs, "en las últimas corridas; pruebo la siguiente.")
     if not c:
         C.log(modelo, ": no hay una corrida completa publicada.")
         return False
@@ -79,12 +103,13 @@ def correr(modelo, corrida=None):
     if not corrida and C.ya_esta(modelo, corr):
         C.log(modelo, corr, "ya estaba en el worker; nada que hacer.")
         return True
-    C.log(modelo, "corrida", corr, "carpeta", ruta)
+    st = stream_de(cfg, c, ruta)
+    C.log(modelo, "corrida", corr, "carpeta", ruta, "resolución", resol, "stream", st)
 
     motivos, vistos_idx = [], set()
 
     def paso(fh):
-        idx = indice(c, ruta, cfg["stream"], fh, motivos)
+        idx = indice(c, ruta, st, fh, motivos, resol)
         if idx is None:
             motivos.append("sin índice del paso %d" % fh)
             return fh, {}
@@ -93,7 +118,7 @@ def correr(modelo, corrida=None):
         for p in cfg["params"]:
             if p in idx:
                 o, n = idx[p]
-                b = pedir(c, ruta, cfg["stream"], fh, rango=(o, o + n - 1), motivos=motivos)
+                b = pedir(c, ruta, st, fh, rango=(o, o + n - 1), motivos=motivos, resol=resol)
                 g = C.leer_grib(b) if b and len(b) == n else None
                 if g is not None:
                     res["10fg" if p == "10fg3" else p] = g
@@ -136,8 +161,12 @@ def correr(modelo, corrida=None):
             datos["p"] = serie("msl", lambda a: a / 100.0)
         if "10fg" in vistos:
             datos["raf"] = serie("10fg")
+        nubes = lambda a: np.where(a <= 1.0001, a * 100.0, a)   # vienen de 0 a 1
         if "tcc" in vistos:
-            datos["nub"] = serie("tcc", lambda a: np.where(a <= 1.0001, a * 100.0, a))
+            datos["nub"] = serie("tcc", nubes)
+        for p, k in (("lcc", "nub_b"), ("mcc", "nub_m"), ("hcc", "nub_a")):   # nubes por capa (23/12)
+            if p in vistos:
+                datos[k] = serie(p, nubes)
         if "mucape" in vistos:
             datos["cape"] = serie("mucape")
         if "tp" in vistos:   # acumulado desde el inicio (metros en el IFS, mm en el AIFS) -> mm por hora de cada tramo
@@ -156,6 +185,11 @@ def correr(modelo, corrida=None):
             datos["pp"] = np.stack([x if x is not None else np.full((len(lats), len(lons)), np.nan) for x in tz])
     pasos_ts = [C.ts(c) + fh * 3600 for fh in pasos]
     # pp_mm: marca de que la lluvia ya va en la unidad correcta (el worker descarta la lluvia de paquetes del AIFS sin esta marca).
-    paq = C.armar_paquete(modelo, corr, pasos_ts, lats, lons, datos, {"fuente": "ECMWF (CC BY 4.0)", "pp_mm": 1})
+    paq = C.armar_paquete(modelo, corr, pasos_ts, lats, lons, datos, {"fuente": "ECMWF (CC BY 4.0)", "pp_mm": 1, "resol": 0.1 if resol == "0p1" else 0.25})
+    if len(paq) > 60e6 and resol == "0p1":
+        # seguro: si el paquete a 0,1° sale demasiado grande para el worker, se toma un punto de cada dos (0,2°, igual mejor que 0,25°)
+        C.log(modelo, ": paquete de %.1f MB, muy grande; se arma a 0,2°." % (len(paq) / 1e6))
+        datos = {k: a[:, ::2, ::2] for k, a in datos.items()}
+        paq = C.armar_paquete(modelo, corr, pasos_ts, lats[::2], lons[::2], datos, {"fuente": "ECMWF (CC BY 4.0)", "pp_mm": 1, "resol": 0.2})
     C.log(modelo, ": paquete de %.1f MB" % (len(paq) / 1e6))
     return C.enviar(modelo, corr, paq)
