@@ -1,10 +1,14 @@
+# Baja cada modelo, lo recorta a la Argentina y el mar y lo manda al worker clima-api.
+# - La vigía del worker (cada 5 minutos) pide un modelo apenas su corrida nueva está publicada.
+# - Respaldo: cada 6 horas se corren todos; lo que ya llegó al worker se saltea.
+# - A mano: Actions → "Clima (modelos)" → Run workflow (modelo "todos" o uno solo; corrida vacía = la última).
 name: Clima (modelos)
 
 on:
   workflow_dispatch:
     inputs:
       modelo:
-        description: "Modelo: IFS, AIFS, IFS-OLAS, GFS, GFS-OLAS, GEFS, ICON, GEM, ARPEGE, WRF o todos"
+        description: "Modelo: IFS, AIFS, IFS-OLAS, GFS, GFS-OLAS, GEFS, ICON, GEM, ARPEGE, WRF, GEM-OLAS, ICON-OLAS, MF-OLAS o todos"
         required: true
         default: "todos"
       corrida:
@@ -29,7 +33,7 @@ jobs:
           MODELO: ${{ inputs.modelo }}
         run: |
           M="$(echo "${MODELO:-todos}" | tr '[:lower:]' '[:upper:]' | tr -d ' ')"
-          TODOS='["IFS","AIFS","IFS-OLAS","GFS","GFS-OLAS","GEFS","ICON","GEM","ARPEGE","WRF"]'
+          TODOS='["IFS","AIFS","IFS-OLAS","GFS","GFS-OLAS","GEFS","ICON","GEM","ARPEGE","WRF","GEM-OLAS","ICON-OLAS","MF-OLAS"]'
           if [ "$M" = "TODOS" ]; then echo "lista=$TODOS" >> "$GITHUB_OUTPUT";
           elif echo "$TODOS" | grep -q "\"$M\""; then echo "lista=[\"$M\"]" >> "$GITHUB_OUTPUT";
           else echo "Modelo desconocido: $M"; exit 1; fi
@@ -53,6 +57,9 @@ jobs:
           cache: pip
           cache-dependency-path: requisitos.txt
       - run: pip install -r requisitos.txt
+      - name: Herramienta de Copernicus Marine (solo para MF-OLAS)
+        if: matrix.modelo == 'MF-OLAS'
+        run: pip install "copernicusmarine>=2,<3"
       - name: Caché de la grilla del ICON
         if: matrix.modelo == 'ICON'
         uses: actions/cache@v4
@@ -63,6 +70,9 @@ jobs:
         env:
           CLIMA_WORKER_URL: ${{ secrets.CLIMA_WORKER_URL }}
           CLIMA_SECRETO: ${{ secrets.CLIMA_SECRETO }}
+          # solo los usa MF-OLAS; si no están cargados, ese modelo se saltea sin error
+          COPERNICUSMARINE_SERVICE_USERNAME: ${{ secrets.COPERNICUSMARINE_SERVICE_USERNAME }}
+          COPERNICUSMARINE_SERVICE_PASSWORD: ${{ secrets.COPERNICUSMARINE_SERVICE_PASSWORD }}
           MODELO: ${{ matrix.modelo }}
           CORRIDA: ${{ inputs.corrida }}
         run: |
