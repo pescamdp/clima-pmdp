@@ -103,6 +103,37 @@ def ultima(urlf, ultimo_paso, corrida=None, n=6):
     return None
 
 
+def agua_gfs(c, pasos, lats, lons):
+    """Temperatura del agua (23/12): sobre el mar, la temperatura de la superficie del GFS es la del agua.
+    Se separa el mar de la tierra con la máscara LAND del mismo archivo y se pasa a la grilla de las olas."""
+    ped = [("TMP", "surface", "ts"), ("LAND", "surface", "tierra")]
+    with cf.ThreadPoolExecutor(max_workers=8) as pool:
+        R = dict(zip(pasos, pool.map(lambda fh: bajar(url_atm(c, fh), ped)[0], pasos)))
+    mascara, filas = None, []
+    for fh in pasos:
+        r = R.get(fh) or {}
+        if r.get("tierra") is not None:
+            mascara = r["tierra"]   # la tierra no cambia: si un paso no la trae, sirve la anterior
+        t = r.get("ts")
+        if t is None or mascara is None or mascara.v.shape != t.v.shape:
+            filas.append(None)
+            continue
+        v = np.where(mascara.v < 0.5, t.v.astype("float64") - 273.15, np.nan)
+        iy = np.clip(np.searchsorted(t.lats, lats), 0, len(t.lats) - 1)
+        iy = np.where(np.abs(t.lats[np.maximum(iy - 1, 0)] - lats) < np.abs(t.lats[iy] - lats), np.maximum(iy - 1, 0), iy)
+        ix = np.clip(np.searchsorted(t.lons, lons), 0, len(t.lons) - 1)
+        ix = np.where(np.abs(t.lons[np.maximum(ix - 1, 0)] - lons) < np.abs(t.lons[ix] - lons), np.maximum(ix - 1, 0), ix)
+        v = v[np.ix_(iy, ix)]
+        lejos = (np.abs(t.lats[iy] - lats)[:, None] > 0.13) | (np.abs(t.lons[ix] - lons)[None, :] > 0.13)
+        v[lejos] = np.nan
+        v[(v < -3) | (v > 40)] = np.nan
+        filas.append(v)
+    if all(f is None for f in filas):
+        return None
+    vacio = np.full((len(lats), len(lons)), np.nan)
+    return np.stack([f if f is not None else vacio for f in filas])
+
+
 def correr_gfs(modelo, corrida=None):
     olas = modelo == "GFS-OLAS"
     urlf, ped = (url_ola, OLAS) if olas else (url_atm, ATM)
@@ -145,6 +176,17 @@ def correr_gfs(modelo, corrida=None):
         elif k == "vis":
             a = np.minimum(a / 1000.0, 300.0)
         datos[k] = a
+    if olas:
+        try:
+            agua = agua_gfs(c, ok, lats, lons)
+        except Exception as e:
+            agua = None
+            C.log(modelo, ": no se pudo armar la temperatura del agua:", str(e)[:200])
+        if agua is not None:
+            datos["agua"] = agua
+            C.log(modelo, ": temperatura del agua incluida.")
+        else:
+            C.log(modelo, ": sin temperatura del agua (no llegó la temperatura de superficie o la máscara de tierra).")
     paq = C.armar_paquete(modelo, corr, [C.ts(c) + fh * 3600 for fh in ok], lats, lons, datos, {"fuente": "NOAA"})
     C.log(modelo, ": paquete de %.1f MB" % (len(paq) / 1e6))
     return C.enviar(modelo, corr, paq)

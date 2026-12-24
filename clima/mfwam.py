@@ -5,7 +5,8 @@ MF-OLAS: MFWAM, el modelo de olas de Météo-France, a 1/12° (unos 9 km), del C
 Solo corre si en el repositorio están los secretos COPERNICUSMARINE_SERVICE_USERNAME y COPERNICUSMARINE_SERVICE_PASSWORD
 (los carga Eugenio en GitHub; acá no se escriben nunca). Sin ellos, se saltea sin error.
 Se baja solo el recorte de la Argentina y el mar, de las próximas 72 horas cada 3 horas, con la herramienta oficial
-copernicusmarine. Licencia: Copernicus Marine Service (citar "E.U. Copernicus Marine Service Information").
+copernicusmarine. Con la misma cuenta se baja también la temperatura del agua en superficie (modelo del océano de
+Copernicus, GLOBAL_ANALYSISFORECAST_PHY_001_024), que va en el mismo paquete. Licencia: Copernicus Marine Service (citar "E.U. Copernicus Marine Service Information").
 """
 import datetime as dt
 import os
@@ -16,10 +17,58 @@ import numpy as np
 from . import comun as C
 
 DATASET = os.environ.get("MFWAM_DATASET", "cmems_mod_glo_wav_anfc_0.083deg_PT3H-i")
+# temperatura del agua (23/12): el modelo del océano de Copernicus (Mercator), campos de superficie cada hora, 1/12°
+DATASET_AGUA = os.environ.get("MFWAM_DATASET_AGUA", "cmems_mod_glo_phy_anfc_0.083deg_PT1H-m")
 # variable de Copernicus -> clave del paquete (mismo formato que las otras olas)
 VARS = {"VHM0": "hs", "VTPK": "tp", "VMDR": "dir",                       # total: altura, período pico, dirección media
         "VHM0_WW": "hs_mv", "VTM01_WW": "tp_mv", "VMDR_WW": "dir_mv",    # mar de viento
         "VHM0_SW1": "hs_sw", "VTM01_SW1": "tp_sw", "VMDR_SW1": "dir_sw"}  # mar de fondo principal
+
+
+def bajar_agua(cm, Dataset, num2date, usuario, clave, c, fin, lats, lons, tiempos):
+    """thetao en superficie, llevado a la grilla y a los pasos de las olas (las dos son de 1/12°)."""
+    D, m = C.DOMINIO, 0.5
+    with tempfile.TemporaryDirectory() as td:
+        cm.subset(dataset_id=DATASET_AGUA, variables=["thetao"],
+                  minimum_longitude=D["lon0"] - m, maximum_longitude=D["lon1"] + m,
+                  minimum_latitude=D["lat0"] - m, maximum_latitude=D["lat1"] + m,
+                  start_datetime=c.strftime("%Y-%m-%dT%H:%M:%S"), end_datetime=fin.strftime("%Y-%m-%dT%H:%M:%S"),
+                  output_directory=td, output_filename="agua.nc", username=usuario, password=clave)
+        hay = os.listdir(td)
+        if not hay:
+            return None
+        with Dataset(os.path.join(td, "agua.nc" if "agua.nc" in hay else hay[0])) as nc:
+            nl = next(n for n in ("latitude", "lat") if n in nc.variables)
+            no = next(n for n in ("longitude", "lon") if n in nc.variables)
+            la, lo = np.array(nc.variables[nl][:], "float64"), np.array(nc.variables[no][:], "float64")
+            tv = nc.variables["time"]
+            ts = [C.ts(dt.datetime(x.year, x.month, x.day, x.hour, x.minute, tzinfo=dt.timezone.utc))
+                  for x in num2date(tv[:], tv.units, getattr(tv, "calendar", "standard"))]
+            a = np.ma.filled(np.ma.masked_invalid(nc.variables["thetao"][:].astype("float64")), np.nan)
+    if a.ndim == 4:
+        a = a[:, 0]
+    il, io = np.argsort(la), np.argsort(lo)
+    la, lo, a = la[il], lo[io], a[:, il][:, :, io]
+    # misma grilla que las olas, punto más cercano (a lo sumo media celda)
+    iy = np.abs(la[None, :] - lats[:, None]).argmin(axis=1)
+    ix = np.abs(lo[None, :] - lons[:, None]).argmin(axis=1)
+    lejos = (np.abs(la[iy] - lats)[:, None] > 0.05) | (np.abs(lo[ix] - lons)[None, :] > 0.05)
+    idx = {t: i for i, t in enumerate(ts)}
+    out = []
+    for t in tiempos:
+        # campos de media horaria: se toma la hora de ese paso o la más cercana dentro de 2 horas
+        i = idx.get(t)
+        if i is None:
+            cerca = [k for k in idx if abs(k - t) <= 7200]
+            i = idx[min(cerca, key=lambda k: abs(k - t))] if cerca else None
+        if i is None:
+            out.append(np.full((len(lats), len(lons)), np.nan))
+            continue
+        v = a[i][np.ix_(iy, ix)]
+        v[lejos] = np.nan
+        out.append(v)
+    out = np.stack(out)
+    return out if np.isfinite(out).any() else None
 
 
 def correr(modelo="MF-OLAS", corrida=None):
@@ -84,6 +133,14 @@ def correr(modelo="MF-OLAS", corrida=None):
     if "hs" not in datos:
         C.log(modelo, ": no vino la altura de ola; no se manda.")
         return False
+    # temperatura del agua: si no llega, el paquete sale igual con las olas
+    try:
+        agua = bajar_agua(cm, Dataset, num2date, usuario, clave, c, fin, lats, lons, tiempos)
+        if agua is not None:
+            datos["agua"] = agua
+            C.log(modelo, ": temperatura del agua incluida.")
+    except Exception as e:
+        C.log(modelo, ": sin temperatura del agua:", str(e)[:300])
     # solo los pasos de cada 3 horas que usa la app (por si el recorte trae más)
     quiero = {C.ts(c) + h * 3600 for h in C.PASOS_3H}
     sel = [i for i, t in enumerate(tiempos) if t in quiero]
