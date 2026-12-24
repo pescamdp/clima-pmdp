@@ -7,7 +7,9 @@ Centro Europeo (ECMWF): datos abiertos, licencia CC BY 4.0, en Amazon sin cuenta
   IFS-OLAS  : olas del Centro Europeo (WAM) a 0,1°, cada 3 h (con el mismo respaldo a 0,25°).
 Se bajan solo los campos necesarios pidiendo por rango de bytes (cada archivo trae un índice JSON).
 A 0,1° cada paso viene partido en dos archivos: superficie ("-sfc", el único que usamos) y niveles de presión ("-pl").
-Las corridas de 06 y 18 UTC del IFS se publican con otro nombre de "stream": scda (atmósfera) y scwv (olas).
+(Para las olas a 0,1° se prueba con "-sfc" y, si no está, sin esa cola.)
+Desde el ciclo 50r1 del IFS (13/05/2026) las corridas de 06 y 18 UTC usan los mismos nombres que las de 00 y 12
+(oper para la atmósfera y wave para las olas): los viejos scda / scwv ya no existen.
 """
 import concurrent.futures as cf
 import json
@@ -34,31 +36,35 @@ if C.os.environ.get("ECMWF_RESOL", "").strip() == "0p25":
 
 
 def stream_de(cfg, c, ruta):
-    """El IFS de 06 y 18 UTC (corte corto) se llama scda / scwv; el resto, oper / wave."""
-    if ruta == "ifs" and c.hour in (6, 18):
-        return {"oper": "scda", "wave": "scwv"}.get(cfg["stream"], cfg["stream"])
+    """Desde el 13/05/2026 todas las corridas (00, 06, 12 y 18) se llaman oper / wave (antes, las de 06 y 18 eran scda / scwv)."""
     return cfg["stream"]
 
 
-def url(c, ruta, stream, paso, base=None, resol="0p25"):
+def colas_de(resol):
+    """Cola del nombre del archivo: a 0,1° "-sfc" (superficie); se prueba también sin cola por si las olas no la llevan."""
+    return ["-sfc", ""] if resol == "0p1" else [""]
+
+
+def url(c, ruta, stream, paso, base=None, resol="0p25", cola=None):
     """0,25°: .../ifs/0p25/oper/20261223000000-24h-oper-fc.grib2 · 0,1°: .../ifs/0p1/oper/20261223000000-24h-oper-fc-sfc.grib2"""
     f, hh = c.strftime("%Y%m%d"), c.hour
-    cola = "-sfc" if resol == "0p1" else ""
+    if cola is None:
+        cola = colas_de(resol)[0]
     return "%s/%s/%02dz/%s/%s/%s/%s%02d0000-%dh-%s-fc%s.grib2" % (base or BASES[0], f, hh, ruta, resol, stream, f, hh, paso, stream, cola)
 
 
-def pedir(c, ruta, stream, paso, sufijo="grib2", rango=None, cabeza=False, motivos=None, resol="0p25"):
+def pedir(c, ruta, stream, paso, sufijo="grib2", rango=None, cabeza=False, motivos=None, resol="0p25", cola=None):
     """Pide el archivo (o un pedazo) probando cada copia hasta que una responda."""
     for base in BASES:
-        u = url(c, ruta, stream, paso, base, resol)[:-6] + "." + sufijo
+        u = url(c, ruta, stream, paso, base, resol, cola)[:-6] + "." + sufijo
         r = C.pedir(u, rango, cabeza=cabeza, intentos=2, espera=60, motivos=motivos)
         if r:
             return r
     return None
 
 
-def indice(c, ruta, stream, paso, motivos=None, resol="0p25"):
-    t = pedir(c, ruta, stream, paso, "index", motivos=motivos, resol=resol)
+def indice(c, ruta, stream, paso, motivos=None, resol="0p25", cola=None):
+    t = pedir(c, ruta, stream, paso, "index", motivos=motivos, resol=resol, cola=cola)
     if not t:
         return None
     out = {}
@@ -74,23 +80,25 @@ def indice(c, ruta, stream, paso, motivos=None, resol="0p25"):
 
 
 def disponible(cfg, c, resol="0p25"):
+    """Devuelve (carpeta, cola) de la primera combinación publicada, o (None, None)."""
     for ruta in cfg["rutas"]:
-        if pedir(c, ruta, stream_de(cfg, c, ruta), cfg["pasos"][-1], "index", cabeza=True, resol=resol):
-            return ruta
-    return None
+        for cola in colas_de(resol):
+            if pedir(c, ruta, stream_de(cfg, c, ruta), cfg["pasos"][-1], "index", cabeza=True, resol=resol, cola=cola):
+                return ruta, cola
+    return None, None
 
 
 def correr(modelo, corrida=None):
     cfg = CFG[modelo]
     cands = [C.corrida_dt(corrida)] if corrida else C.ultimas_corridas(cfg["horas"], n=4, demora_min=5)
-    c, ruta, resol = None, None, None
+    c, ruta, resol, cola = None, None, None, None
     # 1) la corrida más nueva que esté completa en la resolución preferida; 2) si esa resolución no aparece en ninguna, la siguiente.
     #    (El 0,1° sale unas 2 horas después que el 0,25°: mientras tanto se queda la corrida anterior a 0,1°, que ya está en el worker.)
     for rs in cfg["resol"]:
         for x in cands:
-            r_ = disponible(cfg, x, rs)
+            r_, cl = disponible(cfg, x, rs)
             if r_:
-                c, ruta, resol = x, r_, rs
+                c, ruta, resol, cola = x, r_, rs, cl
                 break
         if c:
             break
@@ -104,12 +112,12 @@ def correr(modelo, corrida=None):
         C.log(modelo, corr, "ya estaba en el worker; nada que hacer.")
         return True
     st = stream_de(cfg, c, ruta)
-    C.log(modelo, "corrida", corr, "carpeta", ruta, "resolución", resol, "stream", st)
+    C.log(modelo, "corrida", corr, "carpeta", ruta, "resolución", resol, "stream", st, "cola", cola or "(sin cola)")
 
     motivos, vistos_idx = [], set()
 
     def paso(fh):
-        idx = indice(c, ruta, st, fh, motivos, resol)
+        idx = indice(c, ruta, st, fh, motivos, resol, cola)
         if idx is None:
             motivos.append("sin índice del paso %d" % fh)
             return fh, {}
@@ -118,7 +126,7 @@ def correr(modelo, corrida=None):
         for p in cfg["params"]:
             if p in idx:
                 o, n = idx[p]
-                b = pedir(c, ruta, st, fh, rango=(o, o + n - 1), motivos=motivos, resol=resol)
+                b = pedir(c, ruta, st, fh, rango=(o, o + n - 1), motivos=motivos, resol=resol, cola=cola)
                 g = C.leer_grib(b) if b and len(b) == n else None
                 if g is not None:
                     res["10fg" if p == "10fg3" else p] = g

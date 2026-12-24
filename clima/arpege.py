@@ -23,7 +23,8 @@ TABLA = {
     (0, 2, 22): "raf", (0, 2, 23): "rafu", (0, 2, 24): "rafv",
     (0, 0, 0): "t", (0, 1, 1): "hr", (0, 0, 6): "td",
     (0, 6, 1): "nub",
-    (0, 1, 8): "acum", (0, 1, 65): "acum_lluvia",
+    # lluvia: total (8) o, si no viene, lluvia (65) + nieve (66 o 29) — en agua equivalente, kg/m² = mm
+    (0, 1, 8): "acum", (0, 1, 52): "acum", (0, 1, 65): "acum_lluvia", (0, 1, 66): "acum_nieve", (0, 1, 29): "acum_nieve",
 }
 ALTURA = {"u": 10, "v": 10, "raf": 10, "rafu": 10, "rafv": 10, "t": 2, "hr": 2, "td": 2}
 UNIDAD_H = {0: 1 / 60.0, 1: 1.0, 2: 24.0, 10: 3.0, 11: 6.0, 12: 12.0, 13: 1 / 3600.0}
@@ -93,12 +94,14 @@ def cabecera(b):
         e = esc - 256 if esc > 127 else esc
         nivel = val / (10.0 ** e)
     ini = fin = ft * u
+    estad = None
     if plantilla == 8 and len(s4) >= 53:
         ur = UNIDAD_H.get(s4[48])
         if ur is None:
             return total, None
         fin = ini + int.from_bytes(s4[49:53], "big") * ur
-    return total, {"clave": (disc, cat, num), "sup": sup, "nivel": nivel, "ini": round(ini, 3), "fin": round(fin, 3), "plantilla": plantilla}
+        estad = s4[46]   # 1 = acumulado
+    return total, {"clave": (disc, cat, num), "sup": sup, "nivel": nivel, "ini": round(ini, 3), "fin": round(fin, 3), "plantilla": plantilla, "estad": estad}
 
 
 def inventario(u):
@@ -169,6 +172,15 @@ def correr(modelo="ARPEGE", corrida=None):
                 pedidos.append((g, off, ln, v, paso, paso))
     tipos = sorted({p[3] for p in pedidos})
     C.log("ARPEGE: mensajes a bajar", len(pedidos), "· variables", tipos)
+    # registro de lo que hay de humedad/precipitación (categoría 1) en los archivos, para poder revisar la lluvia
+    prec = {}
+    for filas in inv.values():
+        for _, _, d in filas:
+            if d and d["clave"][0] == 0 and d["clave"][1] == 1:
+                k = (d["clave"][2], d["plantilla"], d.get("estad"))
+                prec.setdefault(k, []).append((d["ini"], d["fin"]))
+    C.log("ARPEGE: precipitación en los archivos (número, plantilla, proceso): " +
+          "; ".join("%s x%d ej. %s" % (k, len(v), sorted(v)[1:4]) for k, v in sorted(prec.items())) if prec else "ARPEGE: no vino ningún campo de precipitación")
     if "u" not in tipos or "t" not in tipos:
         C.log("ARPEGE: no se reconocieron las variables. Ejemplos vistos:", sorted(vistos_otros)[:30])
         return False
@@ -233,29 +245,70 @@ def correr(modelo="ARPEGE", corrida=None):
     if "nub" in tipos:
         n = pila("nub")
         datos["nub"] = n * 100.0 if np.nanmax(n) <= 1.0001 else n
-    pp = lluvia(R, "acum" if "acum" in tipos else "acum_lluvia", ok, vacio) if any(x.startswith("acum") for x in tipos) else None
+    pp = lluvia_total(R, tipos, ok, vacio)
     if pp is not None:
         datos["pp"] = pp
+        C.log("ARPEGE: lluvia armada · máximo en la región %.1f mm/h" % float(np.nanmax(pp)))
     paq = C.armar_paquete("ARPEGE", corr, [C.ts(c) + h * 3600 for h in ok], lats, lons, datos, {"fuente": "Météo-France"})
     C.log("ARPEGE: paquete de %.1f MB" % (len(paq) / 1e6))
     return C.enviar("ARPEGE", corr, paq)
 
 
-def lluvia(R, v, pasos, vacio):
-    """Arma la lluvia acumulada desde el inicio con lo que haya (acumulados desde 0 o por tramos) y la pasa a mm/h."""
-    tramos = {(a, b): f.v.astype("float64") for (k, a, b), f in R.items() if k == v}
+def acumulados(R, v, pasos, vacio):
+    """Lluvia acumulada desde el inicio en cada paso, con lo que venga:
+    - tramos desde el inicio (0 a h), lo normal;
+    - mensajes sin tramo (de h a h) que ya traen el acumulado;
+    - tramos parciales (de a a b) que se van sumando.
+    Si los mensajes sin tramo no crecen con las horas, son lo de cada paso y se suman."""
+    tramos = {(float(a), float(b)): f.v.astype("float64") for (k, a, b), f in R.items() if k == v}
+    if not tramos:
+        return None
     A = {0.0: np.zeros_like(vacio, dtype="float64")}
+    inst = sorted(b for (a, b) in tramos if a == b and b > 0)
+    for (a, b), x in tramos.items():
+        if a == 0.0 and b > 0:
+            A[b] = x
+    if inst and len(inst) >= len(tramos) * 0.5:
+        # un acumulado nunca baja: si en una parte de la grilla baja de un paso al siguiente, es lo de cada paso
+        bajan = max(float(np.mean(np.nan_to_num(tramos[(inst[i], inst[i])]) < np.nan_to_num(tramos[(inst[i - 1], inst[i - 1])]) - 0.05))
+                    for i in range(1, len(inst))) if len(inst) > 1 else 0.0
+        if bajan > 0.002:
+            C.log("ARPEGE: %s viene por paso y no acumulado; se suma." % v)
+            suma = np.zeros_like(vacio, dtype="float64")
+            for b in inst:
+                suma = suma + np.nan_to_num(tramos[(b, b)])
+                A[b] = suma.copy()
+        else:
+            for b in inst:
+                A.setdefault(b, tramos[(b, b)])
     for b in sorted({b for _, b in tramos}):
-        if (0.0, b) in tramos or (0, b) in tramos:
-            A[b] = tramos.get((0.0, b), tramos.get((0, b)))
+        if b in A:
             continue
         for (a, bb), x in tramos.items():
-            if bb == b and a in A:
+            if bb == b and a != b and a in A:
                 A[b] = A[a] + x
                 break
-    acum = [A.get(float(h), A.get(h)) for h in pasos]
+    acum = [A.get(float(h)) for h in pasos]
     if sum(x is not None for x in acum) < len(pasos) * 0.6:
-        C.log("ARPEGE: no se pudo armar la lluvia (tramos vistos: %d)" % len(tramos))
+        C.log("ARPEGE: no se pudo armar %s (tramos vistos: %d, ej. %s)" % (v, len(tramos), sorted(tramos)[:5]))
+        return None
+    return acum
+
+
+def lluvia_total(R, tipos, pasos, vacio):
+    """Lluvia en mm/h de cada tramo: el total si viene; si no, lluvia + nieve (lo que haya)."""
+    if "acum" in tipos:
+        acum = acumulados(R, "acum", pasos, vacio)
+    else:
+        partes = [acumulados(R, k, pasos, vacio) for k in ("acum_lluvia", "acum_nieve") if k in tipos]
+        partes = [p_ for p_ in partes if p_ is not None]
+        if not partes:
+            return None
+        acum = []
+        for k in range(len(pasos)):
+            xs = [p_[k] for p_ in partes if p_[k] is not None]
+            acum.append(sum(xs) if len(xs) == len(partes) else None)
+    if acum is None:
         return None
     tz = C.tasas(acum, pasos)
     return np.stack([x if x is not None else vacio for x in tz])
