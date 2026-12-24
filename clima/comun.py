@@ -177,12 +177,17 @@ def tasas(acum, horas):
 
 
 # ---------------------------------------------------------------- paquete binario
+_ULTIMO = {}   # lo último que se empaquetó, para la verificación (ver verificar())
+
+
 def armar_paquete(modelo, corrida, pasos_ts, lats, lons, datos, extra=None):
     """
     datos: {clave: np.array [paso, lat, lon] (float, NaN = falta)} en la grilla lats x lons (ascendentes, paso regular).
     Formato: 'PMDP' + uint32 largo de la cabecera + cabecera JSON + teselas (int16 little-endian, gzip),
     cada tesela con las variables en el orden de la cabecera: [variable][paso][lat][lon].
     """
+    _ULTIMO.clear()
+    _ULTIMO.update(modelo=modelo, corrida=corrida, pasos=list(pasos_ts), lats=lats, lons=lons, datos=datos)
     claves = [k for k in datos.keys() if k in VARS]
     dla = float(lats[1] - lats[0]) if len(lats) > 1 else 0.25
     dlo = float(lons[1] - lons[0]) if len(lons) > 1 else 0.25
@@ -254,7 +259,11 @@ def enviar(modelo, corrida, paquete):
                                          headers={"Content-Type": "application/octet-stream", "X-Firma": firma, **UA})
             with urllib.request.urlopen(req, timeout=180) as r:
                 log("Worker:", r.status, r.read()[:200].decode("utf-8", "replace"))
-                return True
+            try:
+                verificar(modelo, corrida)
+            except Exception as e:   # la verificación nunca frena el envío del pronóstico
+                log("Verificación: no se pudo registrar:", str(e)[:200])
+            return True
         except urllib.error.HTTPError as e:
             log("Worker respondió", e.code, e.read()[:300].decode("utf-8", "replace"))
             if e.code in (400, 401, 413):
@@ -291,3 +300,83 @@ def leer_idx_noaa(texto):
 
 
 RE_VENTANA = re.compile(r"^(\d+)-(\d+) hour (ave|acc)")
+
+
+# ============================================================ VERIFICACIÓN (23/12)
+# Cuando sale una corrida, se guarda lo que pronostica para los aeropuertos del país (los que manda METAR), a 6, 12, 24,
+# 36, 48 y 72 horas. El worker después lo cruza con lo medido. Solo las corridas de 00 y 12 UTC (alcanza y gasta menos).
+VERIF_MODELOS = {"IFS", "AIFS", "GFS", "GEFS", "ICON", "GEM", "ARPEGE", "WRF"}
+VERIF_PLAZOS = [6, 12, 24, 36, 48, 72]
+
+
+def _bilineal(A, lats, lons, la, lo):
+    """Valor en (la, lo) de una grilla regular ascendente; con esquinas sin dato, promedia las que hay."""
+    if not (lats[0] <= la <= lats[-1] and lons[0] <= lo <= lons[-1]):
+        return None
+    fy = (la - lats[0]) / (lats[1] - lats[0]); fx = (lo - lons[0]) / (lons[1] - lons[0])
+    i, j = min(int(fy), len(lats) - 2), min(int(fx), len(lons) - 2)
+    dy, dx = fy - i, fx - j
+    w = np.array([(1 - dy) * (1 - dx), (1 - dy) * dx, dy * (1 - dx), dy * dx])
+    v = np.array([A[i, j], A[i, j + 1], A[i + 1, j], A[i + 1, j + 1]], dtype="float64")
+    ok = np.isfinite(v)
+    if not ok.any() or w[ok].sum() <= 0:
+        return None
+    return float((v[ok] * w[ok]).sum() / w[ok].sum())
+
+
+def verificar(modelo, corrida):
+    U = dict(_ULTIMO)
+    if modelo not in VERIF_MODELOS or U.get("modelo") != modelo or U.get("corrida") != corrida or int(corrida[8:10]) not in (0, 12):
+        return
+    if not WORKER or not SECRETO:
+        return
+    with urllib.request.urlopen(urllib.request.Request(WORKER + "/v1/verif/estaciones", headers=UA), timeout=20) as r:
+        est = json.loads(r.read()).get("estaciones") or []
+    if not est:
+        log("Verificación: el worker todavía no tiene la lista de aeropuertos.")
+        return
+    lats, lons, D = np.asarray(U["lats"], "float64"), np.asarray(U["lons"], "float64"), U["datos"]
+    base = calendar.timegm(time.strptime(corrida, "%Y%m%d%H"))
+    pasos = [int(x) for x in U["pasos"]]
+    arr = {k: np.asarray(D[k], dtype="float64") for k in ("u", "v", "t", "pp", "nub", "nub_b", "nub_m", "nub_a", "v50", "t50") if k in D}
+    puntos = []
+    for e in est:
+        la, lo = float(e["lat"]), float(e["lng"])
+        filas = []
+        for pl in VERIF_PLAZOS:
+            ts = base + pl * 3600
+            if ts not in pasos:
+                continue
+            k = pasos.index(ts)
+            g = lambda c: _bilineal(arr[c][k], lats, lons, la, lo) if c in arr else None
+            vel = dr = None
+            if "u" in arr and "v" in arr:
+                u, v = g("u"), g("v")
+                if u is not None and v is not None:
+                    vel = math.hypot(u, v) * 3.6
+                    dr = (math.degrees(math.atan2(-u, -v)) + 360) % 360 if math.hypot(u, v) >= 0.05 else None
+            elif "v50" in arr:
+                x = g("v50"); vel = x * 3.6 if x is not None else None
+            tt = g("t") if "t" in arr else g("t50")
+            mm = g("pp")
+            b, m, a = g("nub_b"), g("nub_m"), g("nub_a")
+            if b is not None or m is not None:   # nubes que tapan el sol, igual que la app
+                f = lambda x, q: 1 - min(100, max(0, x or 0)) / 100 * q
+                nub = 100 * (1 - f(b, 1) * f(m, 1) * f(a, 1 / 3))
+            else:
+                nub = g("nub")
+            if vel is None and tt is None:
+                continue
+            r = lambda x, d=1: None if x is None or not math.isfinite(x) else round(x, d)
+            filas.append([time.strftime("%Y-%m-%dT%H", time.gmtime(ts - 3 * 3600)), pl, r(vel), r(dr, 0), r(tt), r(mm, 2), r(nub, 0)])
+        if filas:
+            puntos.append({"id": e["id"], "v": filas})
+    if not puntos:
+        log("Verificación: ningún aeropuerto cae en la grilla.")
+        return
+    cuerpo = json.dumps({"modelo": modelo, "corrida": corrida, "puntos": puntos}, separators=(",", ":")).encode("utf-8")
+    firma = hmac.new(SECRETO.encode("utf-8"), cuerpo, hashlib.sha256).hexdigest()
+    req = urllib.request.Request(WORKER + "/interno/verif", data=cuerpo, method="POST",
+                                 headers={"Content-Type": "application/json", "X-Firma": firma, **UA})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        log("Verificación:", len(puntos), "aeropuertos ·", r.read()[:120].decode("utf-8", "replace"))
