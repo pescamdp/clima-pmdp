@@ -1,0 +1,23 @@
+name: Calificar a Pablo
+on:
+  schedule:
+    # dos veces por día (08:23 y 20:23 de Argentina), cuando ya llegaron las corridas de 00 y 12 UTC de los modelos
+    - cron: "23 11,23 * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: pablo
+  cancel-in-progress: false
+jobs:
+  pablo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node pablo.mjs
+        timeout-minutes: 6
+        env:
+          CLIMA_WORKER_URL: ${{ secrets.CLIMA_WORKER_URL }}
+          CLIMA_SECRETO: ${{ secrets.CLIMA_SECRETO }}
