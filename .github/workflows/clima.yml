@@ -3,6 +3,8 @@
 # - Respaldo: cada 6 horas se corren todos; lo que ya llegó al worker se saltea.
 # - A mano: Actions → "Clima (modelos)" → Run workflow (modelo "todos" o uno solo; corrida vacía = la última).
 name: Clima (modelos)
+# nombre de cada corrida con el modelo y la corrida pedidos (así se ve en Administración → Procesos automáticos)
+run-name: "Clima ${{ inputs.modelo || 'todos (respaldo)' }} ${{ inputs.corrida }}"
 
 on:
   workflow_dispatch:
