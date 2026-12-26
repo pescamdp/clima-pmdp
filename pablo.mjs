@@ -4,6 +4,8 @@
 //
 // Usa el motor de la página (se baja del sitio en cada corrida: siempre es la versión publicada) y los mismos datos que la
 // app: los modelos (clima-api), el aeropuerto y el SMN cercanos (pizarrón) y la verificación de los modelos.
+// Desde el 26/12 se califica sin las correcciones por lo medido: el TAF y el SMN cuentan como fuentes, pero la lectura del
+// aeropuerto no se aplica (es con lo que después se compara).
 // Secretos (los carga GitHub): CLIMA_WORKER_URL y CLIMA_SECRETO, los mismos del proceso de los modelos.
 import { createHmac } from "node:crypto";
 
@@ -56,6 +58,9 @@ async function pabloEn(e) {
   ]);
   if (!punto || !punto.ok) return null;
   const E = { ahora, lugar: { lat: Number(e.lat), lng: Number(e.lng), nombre: e.nombre, mira: null }, punto,
+    /* sinMedido (26/12): se califica el pronóstico propio de Pablo (cómo combina y cuánto confía en cada fuente), sin las
+       correcciones por lo que mide el aeropuerto, que salen de la realidad y no de la forma de pronosticar */
+    sinMedido: true,
     cercano: cercano && cercano.ok ? cercano : null, smn: smn && smn.ok ? smn : null, alertas: { alertas: [] }, mareas: null, rayos: null,
     verif: { lista: [verifNuevo && verifNuevo.ok && verifNuevo.hay ? verifNuevo : null, verifViejo && verifViejo.ok && verifViejo.hay ? verifViejo : null] } };
   let R; try { R = M.calcular(E); } catch (x) { console.log("Error del motor en", e.id, String(x && x.message || x)); return null; }
