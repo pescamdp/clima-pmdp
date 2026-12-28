@@ -69,7 +69,7 @@ async function pabloEn(e) {
   for (const pl of PLAZOS) {
     const c = porTs[emision + pl * H];
     if (!c || !c.n || (c.vel == null && c.temp == null)) continue;
-    v.push([local(emision + pl * H), pl, r1(c.vel), r1(c.dir, 0), r1(c.temp), r1(c.mm, 2), r1(c.nubes, 0)]);
+    v.push([local(emision + pl * H), pl, r1(c.vel), r1(c.dir, 0), r1(c.temp), r1(c.mm, 2), r1(c.nubes, 0), r1(c.raf != null ? c.raf : c.rafEsp)]);   // 28/12: con la ráfaga
   }
   return v.length ? { id: e.id, v } : null;
 }
