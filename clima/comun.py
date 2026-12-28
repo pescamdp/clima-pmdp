@@ -338,7 +338,7 @@ def verificar(modelo, corrida):
     lats, lons, D = np.asarray(U["lats"], "float64"), np.asarray(U["lons"], "float64"), U["datos"]
     base = calendar.timegm(time.strptime(corrida, "%Y%m%d%H"))
     pasos = [int(x) for x in U["pasos"]]
-    arr = {k: np.asarray(D[k], dtype="float64") for k in ("u", "v", "t", "pp", "nub", "nub_b", "nub_m", "nub_a", "v50", "t50") if k in D}
+    arr = {k: np.asarray(D[k], dtype="float64") for k in ("u", "v", "t", "pp", "nub", "nub_b", "nub_m", "nub_a", "v50", "t50", "raf") if k in D}
     puntos = []
     for e in est:
         la, lo = float(e["lat"]), float(e["lng"])
@@ -367,8 +367,10 @@ def verificar(modelo, corrida):
                 nub = g("nub")
             if vel is None and tt is None:
                 continue
+            raf = g("raf")   # 28/12: la ráfaga, para calificarla contra el METAR (m/s → km/h)
+            raf = raf * 3.6 if raf is not None and math.isfinite(raf) else None
             r = lambda x, d=1: None if x is None or not math.isfinite(x) else round(x, d)
-            filas.append([time.strftime("%Y-%m-%dT%H", time.gmtime(ts - 3 * 3600)), pl, r(vel), r(dr, 0), r(tt), r(mm, 2), r(nub, 0)])
+            filas.append([time.strftime("%Y-%m-%dT%H", time.gmtime(ts - 3 * 3600)), pl, r(vel), r(dr, 0), r(tt), r(mm, 2), r(nub, 0), r(raf)])
         if filas:
             puntos.append({"id": e["id"], "v": filas})
     if not puntos:
