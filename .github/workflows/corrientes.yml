@@ -1,0 +1,44 @@
+# Corrientes del mar para el mapa de la app (28/12).
+# Baja de Copernicus la corriente de la superficie total (clima/corrientes.py) y la publica en la rama «corrientes-datos»
+# de este repositorio, reemplazándola entera (no se acumula historia). El worker pizarron-api la lee de ahí.
+# Corre 2 veces por día (01:47 y 13:47 de la Argentina) y a mano desde Actions → "Corrientes del mar" → Run workflow.
+name: Corrientes del mar
+on:
+  schedule:
+    - cron: "47 4,16 * * *"
+  push:
+    paths:
+      - "clima/corrientes.py"
+      - ".github/workflows/corrientes.yml"
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: corrientes
+  cancel-in-progress: false
+jobs:
+  corrientes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install numpy copernicusmarine
+      - run: python clima/corrientes.py
+        env:
+          CORR_SALIDA: datos-corrientes
+          COPERNICUSMARINE_SERVICE_USERNAME: ${{ secrets.COPERNICUSMARINE_SERVICE_USERNAME }}
+          COPERNICUSMARINE_SERVICE_PASSWORD: ${{ secrets.COPERNICUSMARINE_SERVICE_PASSWORD }}
+      - name: Publicar en la rama corrientes-datos
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd datos-corrientes
+          git init -q
+          git checkout -q -b corrientes-datos
+          git add .
+          git -c user.name="corrientes" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Corrientes $(date -u +%Y%m%d%H)"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" corrientes-datos
+          echo "Publicado: $(ls h | wc -l) horas"
