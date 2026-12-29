@@ -51,6 +51,8 @@ VARS = {
     # temperatura en altura (°C) a 925 hPa (unos 750 m) y 850 hPa (unos 1500 m), y presión en superficie (hPa) para saber a
     # qué altura real quedan esos niveles en cada lugar (29/12): con eso se ve si hay «tapa» y si el viento de arriba baja en ráfagas
     "t925": (0.01, 0.0), "t850": (0.01, 0.0), "ps": (0.1, 800.0),
+    # viento en altura (m/s) a 925 y 850 hPa (29/12): si el aire se mezcla, la ráfaga llega más o menos a ese viento
+    "u925": (0.01, 0.0), "v925": (0.01, 0.0), "u850": (0.01, 0.0), "v850": (0.01, 0.0),
     "pll": (0.001, 0.0), "pllf": (0.001, 0.0), "pv25": (0.001, 0.0), "pv40": (0.001, 0.0),
     "v10": (0.01, 0.0), "v50": (0.01, 0.0), "v90": (0.01, 0.0), "t10": (0.01, 0.0), "t50": (0.01, 0.0), "t90": (0.01, 0.0),
 }

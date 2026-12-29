@@ -24,7 +24,7 @@ BASES = [x.rstrip("/") for x in C.os.environ.get("ECMWF_BASE", "https://ecmwf-fo
 ATM = ["10u", "10v", "2t", "2d", "msl", "tp", "tcc", "lcc", "mcc", "hcc", "10fg", "10fg3", "mucape", "sp"]
 # temperatura en altura (29/12): 925 hPa (unos 750 m) y 850 hPa (unos 1500 m). A 0,25° vienen en el mismo archivo;
 # a 0,1°, en el de niveles de presión ("-pl"). Con la presión en superficie (sp) se ve si hay «tapa» y si el viento de arriba baja.
-PL = [("t", "925"), ("t", "850")]
+PL = [("t", "925"), ("t", "850"), ("u", "925"), ("v", "925"), ("u", "850"), ("v", "850")]   # + viento en altura (29/12)
 OLAS = ["swh", "mwd", "pp1d", "shww", "mdww", "mpww", "shts", "mdts", "mpts"]
 CFG = {
     # La lluvia (tp) del IFS viene en metros; la del AIFS, en kg/m² (que ya son milímetros).
@@ -205,10 +205,10 @@ def correr(modelo, corrida=None):
             datos["cape"] = serie("mucape")
         if "sp" in vistos:
             datos["ps"] = serie("sp", lambda a: a / 100.0)
-        for p, lev in cfg.get("pl") or []:   # temperatura en altura (29/12)
+        for p, lev in cfg.get("pl") or []:   # temperatura (°C) y viento (m/s) en altura (29/12)
             k = "%s@%s" % (p, lev)
             if k in vistos:
-                datos["t" + lev] = serie(k, lambda a: a - 273.15)
+                datos[p + lev] = serie(k, (lambda a: a - 273.15) if p == "t" else (lambda a: a))
         if "tp" in vistos:   # acumulado desde el inicio (metros en el IFS, mm en el AIFS) -> mm por hora de cada tramo
             fac = 1000.0 if cfg.get("tp_metros", True) else 1.0
             acum = [campos[fh]["tp"].v * fac if "tp" in campos[fh] else None for fh in pasos]

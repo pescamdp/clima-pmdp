@@ -20,7 +20,9 @@ ATM = [("UGRD", "10 m above ground", "u"), ("VGRD", "10 m above ground", "v"), (
        # nubes por capa (23/12): las bajas y medias tapan el sol; las altas (cirros) casi no
        ("LCDC", "low cloud layer", "nub_b"), ("MCDC", "middle cloud layer", "nub_m"), ("HCDC", "high cloud layer", "nub_a"),
        # temperatura en altura y presión en superficie (29/12): para ver si hay «tapa» y el viento de arriba no baja en ráfagas
-       ("TMP", "925 mb", "t925"), ("TMP", "850 mb", "t850"), ("PRES", "surface", "ps")]
+       ("TMP", "925 mb", "t925"), ("TMP", "850 mb", "t850"), ("PRES", "surface", "ps"),
+       # viento en altura (29/12): cuánto viento hay arriba para bajar en ráfagas si el aire se mezcla
+       ("UGRD", "925 mb", "u925"), ("VGRD", "925 mb", "v925"), ("UGRD", "850 mb", "u850"), ("VGRD", "850 mb", "v850")]
 OLAS = [("HTSGW", "surface", "hs"), ("PERPW", "surface", "tp"), ("DIRPW", "surface", "dir"),
         ("WVHGT", "surface", "hs_mv"), ("WVPER", "surface", "tp_mv"), ("WVDIR", "surface", "dir_mv"),
         ("SWELL", "1 in sequence", "hs_sw"), ("SWPER", "1 in sequence", "tp_sw"), ("SWDIR", "1 in sequence", "dir_sw")]
