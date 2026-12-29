@@ -48,6 +48,9 @@ VARS = {
     "hs_mv": (0.001, 0.0), "tp_mv": (0.01, 0.0), "dir_mv": (0.02, 0.0),
     "hs_sw": (0.001, 0.0), "tp_sw": (0.01, 0.0), "dir_sw": (0.02, 0.0),
     "agua": (0.01, 0.0),   # temperatura del agua en superficie (°C), con las olas (23/12)
+    # temperatura en altura (°C) a 925 hPa (unos 750 m) y 850 hPa (unos 1500 m), y presión en superficie (hPa) para saber a
+    # qué altura real quedan esos niveles en cada lugar (29/12): con eso se ve si hay «tapa» y si el viento de arriba baja en ráfagas
+    "t925": (0.01, 0.0), "t850": (0.01, 0.0), "ps": (0.1, 800.0),
     "pll": (0.001, 0.0), "pllf": (0.001, 0.0), "pv25": (0.001, 0.0), "pv40": (0.001, 0.0),
     "v10": (0.01, 0.0), "v50": (0.01, 0.0), "v90": (0.01, 0.0), "t10": (0.01, 0.0), "t50": (0.01, 0.0), "t90": (0.01, 0.0),
 }

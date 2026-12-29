@@ -18,7 +18,9 @@ ATM = [("UGRD", "10 m above ground", "u"), ("VGRD", "10 m above ground", "v"), (
        ("TMP", "2 m above ground", "t"), ("DPT", "2 m above ground", "td"), ("PRMSL", "mean sea level", "p"),
        ("TCDC", "entire atmosphere", "nub"), ("PRATE", "surface", "pp"), ("VIS", "surface", "vis"), ("CAPE", "surface", "cape"),
        # nubes por capa (23/12): las bajas y medias tapan el sol; las altas (cirros) casi no
-       ("LCDC", "low cloud layer", "nub_b"), ("MCDC", "middle cloud layer", "nub_m"), ("HCDC", "high cloud layer", "nub_a")]
+       ("LCDC", "low cloud layer", "nub_b"), ("MCDC", "middle cloud layer", "nub_m"), ("HCDC", "high cloud layer", "nub_a"),
+       # temperatura en altura y presión en superficie (29/12): para ver si hay «tapa» y el viento de arriba no baja en ráfagas
+       ("TMP", "925 mb", "t925"), ("TMP", "850 mb", "t850"), ("PRES", "surface", "ps")]
 OLAS = [("HTSGW", "surface", "hs"), ("PERPW", "surface", "tp"), ("DIRPW", "surface", "dir"),
         ("WVHGT", "surface", "hs_mv"), ("WVPER", "surface", "tp_mv"), ("WVDIR", "surface", "dir_mv"),
         ("SWELL", "1 in sequence", "hs_sw"), ("SWPER", "1 in sequence", "tp_sw"), ("SWDIR", "1 in sequence", "dir_sw")]
@@ -169,9 +171,9 @@ def correr_gfs(modelo, corrida=None):
             datos["pp"] = np.stack([x if x is not None else vacio for x in tz])
             continue
         a = np.stack([res[fh][0][k].v if k in res[fh][0] else vacio for fh in ok]).astype("float64")
-        if k in ("t", "td"):
+        if k in ("t", "td", "t925", "t850"):
             a = a - 273.15
-        elif k == "p":
+        elif k in ("p", "ps"):
             a = a / 100.0
         elif k == "vis":
             a = np.minimum(a / 1000.0, 300.0)

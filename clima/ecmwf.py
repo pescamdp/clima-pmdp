@@ -21,13 +21,16 @@ from . import comun as C
 # Los mismos archivos están en varios lugares: si uno falla, se prueba el siguiente.
 BASES = [x.rstrip("/") for x in C.os.environ.get("ECMWF_BASE", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com|"
          "https://storage.googleapis.com/ecmwf-open-data|https://data.ecmwf.int/forecasts").split("|") if x.strip()]
-ATM = ["10u", "10v", "2t", "2d", "msl", "tp", "tcc", "lcc", "mcc", "hcc", "10fg", "10fg3", "mucape"]
+ATM = ["10u", "10v", "2t", "2d", "msl", "tp", "tcc", "lcc", "mcc", "hcc", "10fg", "10fg3", "mucape", "sp"]
+# temperatura en altura (29/12): 925 hPa (unos 750 m) y 850 hPa (unos 1500 m). A 0,25° vienen en el mismo archivo;
+# a 0,1°, en el de niveles de presión ("-pl"). Con la presión en superficie (sp) se ve si hay «tapa» y si el viento de arriba baja.
+PL = [("t", "925"), ("t", "850")]
 OLAS = ["swh", "mwd", "pp1d", "shww", "mdww", "mpww", "shts", "mdts", "mpts"]
 CFG = {
     # La lluvia (tp) del IFS viene en metros; la del AIFS, en kg/m² (que ya son milímetros).
     # resol: resoluciones a probar, en orden de preferencia (ECMWF_RESOL=0p25 vuelve al de 25 km)
-    "IFS": {"rutas": ["ifs"], "stream": "oper", "pasos": C.PASOS_3H, "horas": [0, 6, 12, 18], "params": ATM, "tp_metros": True, "resol": ["0p1", "0p25"]},
-    "AIFS": {"rutas": ["aifs-single", "aifs"], "stream": "oper", "pasos": C.PASOS_6H, "horas": [0, 6, 12, 18], "params": ATM, "tp_metros": False, "resol": ["0p25"]},
+    "IFS": {"rutas": ["ifs"], "stream": "oper", "pasos": C.PASOS_3H, "horas": [0, 6, 12, 18], "params": ATM, "pl": PL, "tp_metros": True, "resol": ["0p1", "0p25"]},
+    "AIFS": {"rutas": ["aifs-single", "aifs"], "stream": "oper", "pasos": C.PASOS_6H, "horas": [0, 6, 12, 18], "params": ATM, "pl": PL, "tp_metros": False, "resol": ["0p25"]},
     "IFS-OLAS": {"rutas": ["ifs"], "stream": "wave", "pasos": C.PASOS_3H, "horas": [0, 6, 12, 18], "params": OLAS, "resol": ["0p1", "0p25"]},
 }
 if C.os.environ.get("ECMWF_RESOL", "").strip() == "0p25":
@@ -76,6 +79,10 @@ def indice(c, ruta, stream, paso, motivos=None, resol="0p25", cola=None):
         p = x.get("param")
         if p and p not in out and x.get("levtype", "sfc") in ("sfc", "hl", "") and "_offset" in x and "_length" in x:
             out[p] = (int(x["_offset"]), int(x["_length"]))
+        elif p and x.get("levtype") == "pl" and "_offset" in x and "_length" in x:
+            k = "%s@%s" % (p, str(x.get("levelist", "")).strip())
+            if k not in out:
+                out[k] = (int(x["_offset"]), int(x["_length"]))
     return out
 
 
@@ -132,6 +139,25 @@ def correr(modelo, corrida=None):
                     res["10fg" if p == "10fg3" else p] = g
                 elif b:
                     motivos.append("%s paso %d: llegaron %d bytes de %d" % (p, fh, len(b), n))
+        pl = cfg.get("pl") or []
+        if pl:
+            claves = ["%s@%s" % x for x in pl]
+            fuente_pl, idx_pl = cola, idx
+            if not any(k in idx for k in claves) and resol == "0p1":
+                fuente_pl = "-pl"
+                idx_pl = indice(c, ruta, st, fh, None, resol, fuente_pl) or {}
+            for k in claves:
+                if k not in idx_pl:
+                    continue
+                o, n = idx_pl[k]
+                b = pedir(c, ruta, st, fh, rango=(o, o + n - 1), motivos=motivos, resol=resol, cola=fuente_pl)
+                g = C.leer_grib(b) if b and len(b) == n else None
+                # solo si viene en la misma grilla que la superficie (si no, no se puede apilar con el resto y se descarta)
+                ref_sfc = next(iter(res.values()), None)
+                if g is not None and ref_sfc is not None and g.v.shape == ref_sfc.v.shape:
+                    res[k] = g
+                elif g is not None:
+                    motivos.append("%s paso %d: grilla distinta a la de superficie" % (k, fh))
         return fh, res
 
     campos = {}
@@ -177,6 +203,12 @@ def correr(modelo, corrida=None):
                 datos[k] = serie(p, nubes)
         if "mucape" in vistos:
             datos["cape"] = serie("mucape")
+        if "sp" in vistos:
+            datos["ps"] = serie("sp", lambda a: a / 100.0)
+        for p, lev in cfg.get("pl") or []:   # temperatura en altura (29/12)
+            k = "%s@%s" % (p, lev)
+            if k in vistos:
+                datos["t" + lev] = serie(k, lambda a: a - 273.15)
         if "tp" in vistos:   # acumulado desde el inicio (metros en el IFS, mm en el AIFS) -> mm por hora de cada tramo
             fac = 1000.0 if cfg.get("tp_metros", True) else 1.0
             acum = [campos[fh]["tp"].v * fac if "tp" in campos[fh] else None for fh in pasos]
